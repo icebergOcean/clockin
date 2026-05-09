@@ -1,0 +1,12 @@
+.vscode
+.idea
+__pycache__/
+*.py[cod]
+.Python
+.venv/
+venv/
+env/
+.env
+.env.*
+*.log
+setcookie.py
