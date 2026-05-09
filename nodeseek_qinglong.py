@@ -169,11 +169,8 @@ def sign(cookie: str, random_attendance: bool) -> Tuple[bool, str, Dict[str, Any
     return False, message or f"签到失败: {data}", data
 
 
-def notify(title: str, content: str, only_on_failure: bool = False) -> None:
-    if only_on_failure and not env_bool("NODESEEK_NOTIFY_ON_FAILURE", True):
-        return
-
-    if not env_bool("NODESEEK_NOTIFY", False) and not only_on_failure:
+def notify(title: str, content: str, failed: bool = False) -> None:
+    if env_bool("CLOCKIN_NOTIFY_ONLY_FAILURE", True) and not failed:
         return
 
     try:
@@ -191,7 +188,7 @@ def main() -> int:
     if not cookies:
         msg = "未找到 Cookie，请在青龙环境变量中设置 NODESEEK_COOKIE"
         print(msg)
-        notify("NodeSeek 签到失败", msg, only_on_failure=True)
+        notify("NodeSeek 签到失败", msg, failed=True)
         return 1
 
     random_attendance = env_bool("NODESEEK_ATTENDANCE_RANDOM", False)
@@ -219,7 +216,7 @@ def main() -> int:
     print(summary)
 
     if failed:
-        notify("NodeSeek 签到失败", summary, only_on_failure=True)
+        notify("NodeSeek 签到失败", summary, failed=True)
         return 1
 
     notify("NodeSeek 签到完成", summary)
