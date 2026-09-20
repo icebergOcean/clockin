@@ -6,6 +6,8 @@ new Env('V2EX 每日登录奖励')
 青龙环境变量:
   V2EX_COOKIE              必填。V2EX 登录后的 Cookie。
   V2EX_COOKIE1/2/3...      可选。多账号时推荐用编号变量。
+  V2EX_USER_AGENT          可选。获取 Cookie 时浏览器的 User-Agent。
+  V2EX_IMPERSONATE         可选。curl_cffi 浏览器指纹，默认 chrome。
 
 依赖:
   curl_cffi
@@ -153,36 +155,97 @@ def extract_reward_summary(page_html: str) -> str:
     return text[:180] if text else "页面无可读内容"
 
 
-def base_headers(cookie: str, referer: str = HOME_URL) -> dict:
-    return {
+def base_headers(referer: str = HOME_URL) -> dict:
+    headers = {
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
         "Referer": referer,
-        "Cookie": cookie,
     }
+    user_agent = os.getenv("V2EX_USER_AGENT", "").strip()
+    if user_agent:
+        headers["User-Agent"] = user_agent
+    return headers
 
 
 def sign(cookie: str) -> Tuple[bool, str]:
     if curl_cffi is None:
         return False, "未安装 curl_cffi，请在青龙依赖管理中安装 curl_cffi"
 
-    session = curl_cffi.Session(impersonate="chrome")
+    session = None
+    try:
+        session = curl_cffi.Session(
+            impersonate=os.getenv("V2EX_IMPERSONATE", "chrome").strip() or "chrome"
+        )
+        # 只导入一次，让后续 Set-Cookie 更新会话，避免固定 Cookie 请求头覆盖新值。
+        for part in cookie.split(";"):
+            name, separator, value = part.strip().partition("=")
+            if separator and name:
+                session.cookies.set(name, value, domain=".v2ex.com", path="/")
+        return sign_session(session)
+    except Exception as exc:
+        return False, f"初始化或请求失败: {type(exc).__name__}，请检查浏览器指纹配置和网络"
+    finally:
+        if session is not None:
+            session.close()
 
+
+def response_error(response) -> Optional[str]:
+    """只输出错误分类，不记录 Cookie、令牌或整段响应正文。"""
+    headers = {key.lower(): value for key, value in response.headers.items()}
+    body = response.text.lower()
+    status = response.status_code
+    challenge = headers.get("cf-mitigated", "").lower() == "challenge" or any(
+        marker in body for marker in ("/cdn-cgi/challenge-platform/", "cf-chl-", "just a moment...")
+    )
+    if challenge:
+        return (
+            f"HTTP {status}，Cloudflare 人机验证拦截；请在与青龙相同出口网络的浏览器中"
+            "完成验证，更新完整 V2EX_COOKIE（包含验证后生成的 cf_clearance，如有），"
+            "并设置对应的 V2EX_USER_AGENT 和 V2EX_IMPERSONATE。curl_cffi 不会执行 JS 验证"
+        )
+    if status == 403:
+        return (
+            "HTTP 403，服务器拒绝访问（未检测到 Cloudflare 验证页）；"
+            "请在与青龙相同出口网络的浏览器访问每日奖励页面，"
+            "若同样失败请检查出口 IP/代理限制，否则更新完整 Cookie 和浏览器参数"
+        )
+    if status >= 400:
+        return f"HTTP {status}"
+    return None
+
+
+def sign_session(session) -> Tuple[bool, str]:
     try:
         daily_response = session.get(
             DAILY_URL,
-            headers=base_headers(cookie),
+            headers=base_headers(),
             timeout=TIMEOUT_SECONDS,
         )
     except Exception as exc:
-        return False, f"打开每日奖励页面失败: {exc}"
+        return False, f"打开每日奖励页面失败: {type(exc).__name__}，请检查网络和浏览器指纹配置"
+
+    # 某些会话需先访问首页获取服务器 Cookie；只恢复一次，避免持续撞击 403。
+    if daily_response.status_code == 403:
+        try:
+            home_response = session.get(
+                HOME_URL, headers=base_headers(), timeout=TIMEOUT_SECONDS
+            )
+            home_error = response_error(home_response)
+            if home_error:
+                return False, f"打开每日奖励页面失败，首页检查也失败: {home_error}"
+            daily_response = session.get(
+                DAILY_URL, headers=base_headers(), timeout=TIMEOUT_SECONDS
+            )
+        except Exception as exc:
+            return False, f"403 后恢复会话失败: {type(exc).__name__}，请检查网络或代理"
+
+    error = response_error(daily_response)
+    if error:
+        return False, f"打开每日奖励页面失败: {error}"
 
     daily_html = daily_response.text
     final_url = str(getattr(daily_response, "url", ""))
     daily_text = strip_tags(daily_html)
-
-    if daily_response.status_code >= 400:
-        return False, f"打开每日奖励页面失败: HTTP {daily_response.status_code}"
 
     if "/signin" in final_url or ("登录" in daily_text and "每日登录奖励" not in daily_html):
         return False, "Cookie 可能已失效，访问每日奖励页面被重定向到登录页"
@@ -200,15 +263,16 @@ def sign(cookie: str) -> Tuple[bool, str]:
     try:
         redeem_response = session.get(
             redeem_url,
-            headers=base_headers(cookie, referer=DAILY_URL),
+            headers=base_headers(referer=DAILY_URL),
             timeout=TIMEOUT_SECONDS,
         )
     except Exception as exc:
-        return False, f"领取每日奖励失败: {exc}"
+        return False, f"领取每日奖励失败: {type(exc).__name__}，请检查网络"
 
     redeem_html = redeem_response.text
-    if redeem_response.status_code >= 400:
-        return False, f"领取每日奖励失败: HTTP {redeem_response.status_code}"
+    error = response_error(redeem_response)
+    if error:
+        return False, f"领取每日奖励失败: {error}"
 
     redeem_text = strip_tags(redeem_html)
     summary = extract_reward_summary(redeem_html)
