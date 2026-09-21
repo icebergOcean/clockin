@@ -7,10 +7,10 @@ new Env('V2EX 每日登录奖励')
   V2EX_COOKIE              必填。V2EX 登录后的 Cookie。
   V2EX_COOKIE1/2/3...      可选。多账号时推荐用编号变量。
   V2EX_USER_AGENT          可选。获取 Cookie 时浏览器的 User-Agent。
-  V2EX_IMPERSONATE         可选。curl_cffi 浏览器指纹，默认 chrome。
+  V2EX_IMPERSONATE         可选。curl_cffi 浏览器指纹，默认 chrome150。
 
 依赖:
-  curl_cffi
+  curl_cffi >= 0.16.3（旧版默认浏览器指纹可能触发 Cloudflare 验证）
 
 """
 
@@ -34,6 +34,8 @@ BASE_URL = "https://www.v2ex.com"
 HOME_URL = f"{BASE_URL}/"
 DAILY_URL = f"{BASE_URL}/mission/daily"
 TIMEOUT_SECONDS = 20
+DEFAULT_IMPERSONATE = "chrome150"
+MIN_CURL_CFFI_VERSION = (0, 16, 3)
 
 REDEEM_PATTERNS = [
     re.compile(r"location\.href\s*=\s*['\"](?P<url>/mission/daily/redeem\?once=[^'\"]+)['\"]"),
@@ -152,7 +154,41 @@ def extract_reward_summary(page_html: str) -> str:
         if keyword in text:
             return keyword
 
-    return text[:180] if text else "页面无可读内容"
+    return "未提取到奖励详情"
+
+
+def impersonate_profile() -> str:
+    return os.getenv("V2EX_IMPERSONATE", "").strip() or DEFAULT_IMPERSONATE
+
+
+def curl_cffi_version() -> str:
+    version = getattr(curl_cffi, "__version__", "")
+    if isinstance(version, str) and re.fullmatch(r"[a-zA-Z0-9_.+-]{1,64}", version):
+        return version
+    return "未知"
+
+
+def runtime_error() -> Optional[str]:
+    if curl_cffi is None:
+        return "未安装 curl_cffi，请在青龙依赖管理中安装 curl_cffi>=0.16.3"
+    version = curl_cffi_version()
+    match = re.match(r"^(\d+)\.(\d+)\.(\d+)(?:\D|$)", version)
+    if match and tuple(map(int, match.groups())) < MIN_CURL_CFFI_VERSION:
+        return f"当前 Python 实际加载 curl_cffi {version}，需要 >=0.16.3；请检查青龙任务使用的 Python 依赖路径"
+    return None
+
+
+def client_summary() -> str:
+    profile = impersonate_profile()
+    if not re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", profile):
+        profile = "格式异常"
+    return f"curl_cffi={curl_cffi_version()}，V2EX_IMPERSONATE={profile}"
+
+
+def request_error(stage: str, exc: Exception) -> str:
+    if type(exc).__name__ == "ImpersonateError":
+        return f"{stage}: 当前 curl_cffi 不支持 V2EX_IMPERSONATE 指纹配置，请检查配置或使用默认 {DEFAULT_IMPERSONATE}"
+    return f"{stage}: {type(exc).__name__}，请检查网络和浏览器指纹配置"
 
 
 def base_headers(referer: str = HOME_URL) -> dict:
@@ -168,40 +204,76 @@ def base_headers(referer: str = HOME_URL) -> dict:
 
 
 def sign(cookie: str) -> Tuple[bool, str]:
-    if curl_cffi is None:
-        return False, "未安装 curl_cffi，请在青龙依赖管理中安装 curl_cffi"
+    error = runtime_error()
+    if error:
+        return False, error
 
     session = None
     try:
-        session = curl_cffi.Session(
-            impersonate=os.getenv("V2EX_IMPERSONATE", "chrome").strip() or "chrome"
-        )
+        session = curl_cffi.Session(impersonate=impersonate_profile())
         # 只导入一次，让后续 Set-Cookie 更新会话，避免固定 Cookie 请求头覆盖新值。
         for part in cookie.split(";"):
             name, separator, value = part.strip().partition("=")
             if separator and name:
                 session.cookies.set(name, value, domain=".v2ex.com", path="/")
-        return sign_session(session)
+        ok, message = sign_session(session)
+        if not ok:
+            message = f"{message}；配置检查: {config_summary(cookie)}"
+        return ok, message
     except Exception as exc:
-        return False, f"初始化或请求失败: {type(exc).__name__}，请检查浏览器指纹配置和网络"
+        return False, f"{request_error('初始化或请求失败', exc)}；配置检查: {config_summary(cookie)}"
     finally:
         if session is not None:
             session.close()
 
 
+def config_summary(cookie: str) -> str:
+    """报告运行版本和配置状态，不输出 Cookie、UA 或代理地址。"""
+    has_clearance = any(
+        name.strip() == "cf_clearance" and bool(value.strip())
+        for name, separator, value in (part.partition("=") for part in cookie.split(";"))
+        if separator
+    )
+    user_agent = bool(os.getenv("V2EX_USER_AGENT", "").strip())
+    if any(os.getenv(name, "").strip() for name in (
+        "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"
+    )):
+        proxy = "检测到系统代理变量"
+    else:
+        proxy = "未设置代理变量（实际出口需自行核对）"
+    return (
+        f"{client_summary()}，"
+        f"cf_clearance={'已提供（不代表有效）' if has_clearance else '未提供'}，"
+        f"V2EX_USER_AGENT={'已设置' if user_agent else '未设置（使用指纹默认 UA）'}，{proxy}"
+    )
+
+
+def is_cloudflare_challenge(response) -> bool:
+    headers = {key.lower(): value for key, value in response.headers.items()}
+    if headers.get("cf-mitigated", "").strip().lower() == "challenge":
+        return True
+
+    # 正常 HTML 也可能包含 /cdn-cgi/challenge-platform/ 的后台检测脚本。
+    # 响应头缺失时，同时检查验证页标题和 Cloudflare 标记，避免误判正常页面。
+    body = response.text.lower()
+    title = re.search(r"<title\b[^>]*>(.*?)</title\s*>", body, re.S)
+    return bool(
+        title
+        and strip_tags(title.group(1)) in {"just a moment...", "just a moment…"}
+        and any(marker in body for marker in (
+            "/cdn-cgi/challenge-platform/", "cf-chl-", "_cf_chl_opt"
+        ))
+    )
+
+
 def response_error(response) -> Optional[str]:
     """只输出错误分类，不记录 Cookie、令牌或整段响应正文。"""
-    headers = {key.lower(): value for key, value in response.headers.items()}
-    body = response.text.lower()
     status = response.status_code
-    challenge = headers.get("cf-mitigated", "").lower() == "challenge" or any(
-        marker in body for marker in ("/cdn-cgi/challenge-platform/", "cf-chl-", "just a moment...")
-    )
-    if challenge:
+    if is_cloudflare_challenge(response):
         return (
-            f"HTTP {status}，Cloudflare 人机验证拦截；请在与青龙相同出口网络的浏览器中"
-            "完成验证，更新完整 V2EX_COOKIE（包含验证后生成的 cf_clearance，如有），"
-            "并设置对应的 V2EX_USER_AGENT 和 V2EX_IMPERSONATE。curl_cffi 不会执行 JS 验证"
+            f"HTTP {status}，Cloudflare 人机验证拦截，尚不能判断登录 Cookie 是否有效；"
+            "请先核对日志中的指纹配置。若仍被拦截，在同一出口 IP 的浏览器中"
+            "完成验证后更新完整 Cookie 和对应 UA；curl_cffi 不会执行 JS 验证"
         )
     if status == 403:
         return (
@@ -222,9 +294,13 @@ def sign_session(session) -> Tuple[bool, str]:
             timeout=TIMEOUT_SECONDS,
         )
     except Exception as exc:
-        return False, f"打开每日奖励页面失败: {type(exc).__name__}，请检查网络和浏览器指纹配置"
+        return False, request_error("打开每日奖励页面失败", exc)
 
-    # 某些会话需先访问首页获取服务器 Cookie；只恢复一次，避免持续撞击 403。
+    # 已明确识别的验证页无法通过 HTTP 重试解决，不再请求首页。
+    if is_cloudflare_challenge(daily_response):
+        return False, f"打开每日奖励页面失败: {response_error(daily_response)}"
+
+    # 普通 403 可能需先访问首页获取服务器 Cookie；只恢复一次。
     if daily_response.status_code == 403:
         try:
             home_response = session.get(
@@ -237,7 +313,7 @@ def sign_session(session) -> Tuple[bool, str]:
                 DAILY_URL, headers=base_headers(), timeout=TIMEOUT_SECONDS
             )
         except Exception as exc:
-            return False, f"403 后恢复会话失败: {type(exc).__name__}，请检查网络或代理"
+            return False, request_error("403 后恢复会话失败", exc)
 
     error = response_error(daily_response)
     if error:
@@ -267,7 +343,7 @@ def sign_session(session) -> Tuple[bool, str]:
             timeout=TIMEOUT_SECONDS,
         )
     except Exception as exc:
-        return False, f"领取每日奖励失败: {type(exc).__name__}，请检查网络"
+        return False, request_error("领取每日奖励失败", exc)
 
     redeem_html = redeem_response.text
     error = response_error(redeem_response)
@@ -275,15 +351,22 @@ def sign_session(session) -> Tuple[bool, str]:
         return False, f"领取每日奖励失败: {error}"
 
     redeem_text = strip_tags(redeem_html)
-    summary = extract_reward_summary(redeem_html)
-    if (
-        "每日登录奖励已领取" in redeem_text
-        or "领取成功" in redeem_text
-        or re.search(r"已连续(?:登录|领取)\s*[0-9,]+\s*天", redeem_text)
-    ):
-        return True, f"签到成功，{summary}"
+    if "每日登录奖励已领取" in redeem_text or "领取成功" in redeem_text:
+        return True, f"签到成功，{extract_reward_summary(redeem_html)}"
 
-    return False, f"领取后未确认成功: {summary}"
+    # 连续登录天数也会出现在未领取页面；只读复查一次，不重复提交 once 令牌。
+    try:
+        check_response = session.get(
+            DAILY_URL, headers=base_headers(), timeout=TIMEOUT_SECONDS
+        )
+    except Exception as exc:
+        return False, request_error("领取后检查状态失败", exc)
+    error = response_error(check_response)
+    if error:
+        return False, f"领取后检查状态失败: {error}"
+    if "每日登录奖励已领取" in strip_tags(check_response.text):
+        return True, f"签到成功，{extract_reward_summary(check_response.text)}"
+    return False, "领取后未确认成功，请在浏览器中查看每日奖励状态"
 
 
 def notify(title: str, content: str, failed: bool = False) -> None:
@@ -301,6 +384,13 @@ def notify(title: str, content: str, failed: bool = False) -> None:
 
 
 def main() -> int:
+    print(f"运行环境: {client_summary()}")
+    error = runtime_error()
+    if error:
+        print(error)
+        notify("V2EX 签到失败", error, failed=True)
+        return 1
+
     cookies = collect_cookies()
     if not cookies:
         msg = "未找到 Cookie，请在青龙环境变量中设置 V2EX_COOKIE"
